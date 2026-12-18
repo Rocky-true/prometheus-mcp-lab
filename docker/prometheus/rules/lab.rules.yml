@@ -1,0 +1,39 @@
+groups:
+  - name: lab-host
+    interval: 30s
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.job }} / {{ $labels.instance }} 抓取失败'
+          description: 'Prometheus 连续 1 分钟抓不到该 target，检查容器是否存活、端口是否可达。'
+
+      - alert: HostHighCPU
+        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} CPU 使用率过高'
+          description: '近 5 分钟平均 CPU 使用率超过 80%，当前 {{ $value | printf "%.1f" }}%。'
+
+      - alert: HostHighMemory
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 内存使用率过高'
+          description: '内存使用率超过 85%，当前 {{ $value | printf "%.1f" }}%。'
+
+      - alert: HostDiskSpaceLow
+        expr: (1 - node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay|squashfs|iso9660"} / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|overlay|squashfs|iso9660"}) * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} 根分区使用率过高'
+          description: '根分区使用率超过 85%，当前 {{ $value | printf "%.1f" }}%。'

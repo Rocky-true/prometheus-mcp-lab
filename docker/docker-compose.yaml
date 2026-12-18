@@ -1,0 +1,78 @@
+name: prom-lab
+
+# 所有容器共用日志轮转配置：单文件 20MB，最多 3 个
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  # ==================== Prometheus ====================
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: prom-lab-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prom-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    logging: *default-logging
+
+  # ==================== 主机指标（只留 node-exporter）====================
+  # 宿主机指标挂载进容器，采集 CPU / 内存 / 磁盘 / 网络；不暴露端口，
+  # 只给同 compose 网络里的 Prometheus 抓。
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: prom-lab-node-exporter
+    restart: unless-stopped
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.sysfs=/host/sys"
+      - "--path.rootfs=/rootfs"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc|boot)($$|/)"
+    expose:
+      - "9100"
+    logging: *default-logging
+
+  # ==================== Grafana ====================
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: prom-lab-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      # 实验环境默认密码，正式用请改掉；已有 grafana-data 卷时改这里不会生效，
+      # 用：docker compose exec grafana grafana cli admin reset-admin-password '新密码'
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      TZ: Asia/Shanghai
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    ports:
+      - "3000:3000"
+    logging: *default-logging
+
+volumes:
+  prom-data:
+  grafana-data:

@@ -1,0 +1,34 @@
+# Prometheus 只做本命名空间内的 endpoints 服务发现，用 namespace 级 Role 就够了，
+# 不需要 cluster-admin，也不需要读 Secret。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-lab
+  namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prometheus-lab
+  namespace: monitoring
+rules:
+  - apiGroups: [""]
+    resources: ["services", "endpoints", "pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-lab
+  namespace: monitoring
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-lab
+    namespace: monitoring
+roleRef:
+  kind: Role
+  name: prometheus-lab
+  apiGroup: rbac.authorization.k8s.io

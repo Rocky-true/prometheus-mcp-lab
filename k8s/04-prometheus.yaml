@@ -1,0 +1,255 @@
+# K8s 版 Prometheus：裸 Deployment，不依赖 Prometheus Operator / CRD。
+# 采集范围收敛为：Prometheus 自身 + node-exporter（3 节点）+ kube-state-metrics。
+# 不装 cAdvisor / apiserver / kubelet / CoreDNS / 联邦，3 台节点的小集群足够用。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-lab-config
+  namespace: monitoring
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+      external_labels:
+        monitor: prom-lab
+
+    rule_files:
+      - /etc/prometheus/rules/*.yml
+
+    scrape_configs:
+      - job_name: prometheus
+        static_configs:
+          - targets: ['localhost:9090']
+            labels:
+              cluster: lab
+
+      # KSM：monitoring/kube-state-metrics Service，端口名 http
+      - job_name: k8s-ksm
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names: [monitoring]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_label_monitoring]
+            action: keep
+            regex: prom-lab
+          - source_labels: [__meta_kubernetes_service_label_k8s_exporter]
+            action: keep
+            regex: ksm
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            action: keep
+            regex: http
+          - target_label: job
+            replacement: k8s-ksm
+          - target_label: cluster
+            replacement: lab
+          - target_label: exporter
+            replacement: ksm
+
+      # node-exporter：headless Service，每节点一个 Endpoint，端口名 metrics
+      - job_name: k8s-node
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names: [monitoring]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_service_label_monitoring]
+            action: keep
+            regex: prom-lab
+          - source_labels: [__meta_kubernetes_service_label_k8s_exporter]
+            action: keep
+            regex: node
+          - source_labels: [__meta_kubernetes_endpoint_port_name]
+            action: keep
+            regex: metrics
+          - target_label: job
+            replacement: k8s-node
+          - target_label: cluster
+            replacement: lab
+          - target_label: exporter
+            replacement: node
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-lab-rules
+  namespace: monitoring
+data:
+  lab-k8s.rules.yml: |
+    groups:
+      - name: lab-k8s
+        interval: 30s
+        rules:
+          - alert: TargetDown
+            expr: up == 0
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: '{{ $labels.job }} / {{ $labels.instance }} 抓取失败'
+              description: 'Prometheus 连续 1 分钟抓不到该 target，检查采集组件是否存活。'
+
+          - alert: K8sNodeHighCPU
+            expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{job="k8s-node",mode="idle"}[5m])) * 100) > 80
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: '{{ $labels.instance }} CPU 使用率过高'
+              description: '近 5 分钟平均 CPU 使用率超过 80%，当前 {{ $value | printf "%.1f" }}%。'
+
+          - alert: K8sNodeHighMemory
+            expr: (1 - node_memory_MemAvailable_bytes{job="k8s-node"} / node_memory_MemTotal_bytes{job="k8s-node"}) * 100 > 85
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: '{{ $labels.instance }} 内存使用率过高'
+              description: '内存使用率超过 85%，当前 {{ $value | printf "%.1f" }}%。'
+
+          - alert: K8sNodeDiskLow
+            expr: (1 - node_filesystem_avail_bytes{job="k8s-node",mountpoint="/",fstype!~"tmpfs|overlay|squashfs|iso9660"} / node_filesystem_size_bytes{job="k8s-node",mountpoint="/",fstype!~"tmpfs|overlay|squashfs|iso9660"}) * 100 > 85
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: '{{ $labels.instance }} 根分区使用率过高'
+              description: '根分区使用率超过 85%，当前 {{ $value | printf "%.1f" }}%。'
+
+          - alert: K8sPodNotRunning
+            expr: kube_pod_status_phase{phase=~"Pending|Failed"} == 1
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: '{{ $labels.namespace }}/{{ $labels.pod }} 处于 {{ $labels.phase }}'
+              description: 'Pod 已 10 分钟未进入 Running，检查调度 / 镜像拉取 / 资源配额。'
+
+          - alert: K8sContainerRestartHigh
+            expr: increase(kube_pod_container_status_restarts_total[1h]) >= 3
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: '{{ $labels.namespace }}/{{ $labels.pod }} 容器频繁重启'
+              description: '容器 {{ $labels.container }} 近 1 小时重启超过 3 次，检查 CrashLoopBackOff / OOM / 探针配置。'
+
+          - alert: K8sContainerOOMKilled
+            expr: kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+            for: 0m
+            labels:
+              severity: critical
+            annotations:
+              summary: '{{ $labels.namespace }}/{{ $labels.pod }} 发生 OOMKilled'
+              description: '容器 {{ $labels.container }} 被 OOM 杀死，检查 memory limits 与应用内存占用。'
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-lab-data
+  namespace: monitoring
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # 不写 storageClassName，用集群默认 StorageClass（k3s 是 local-path，ACK 是 alicloud-disk-*）。
+  # 集群没有默认 SC 时先建一个，或把下面改成 emptyDir 临时跑。
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus-lab
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.55.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - '--config.file=/etc/prometheus/prometheus.yml'
+            - '--storage.tsdb.path=/prometheus'
+            - '--storage.tsdb.retention.time=7d'
+            - '--web.enable-lifecycle'
+          env:
+            - name: GOMEMLIMIT
+              value: "800MiB"
+          ports:
+            - name: web
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9090
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: rules
+              mountPath: /etc/prometheus/rules
+            - name: data
+              mountPath: /prometheus
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-lab-config
+            items:
+              - key: prometheus.yml
+                path: prometheus.yml
+        - name: rules
+          configMap:
+            name: prometheus-lab-rules
+            items:
+              - key: lab-k8s.rules.yml
+                path: lab-k8s.rules.yml
+        - name: data
+          persistentVolumeClaim:
+            claimName: prometheus-lab-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app: prometheus
+spec:
+  type: ClusterIP
+  selector:
+    app: prometheus
+  ports:
+    - name: web
+      port: 9090
+      targetPort: 9090
